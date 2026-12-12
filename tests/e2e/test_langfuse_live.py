@@ -5,10 +5,8 @@ import json
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from time import monotonic
-from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -25,32 +23,12 @@ from digintlab_langfuse import (
     init_langfuse_telemetry,
 )
 from digintlab_langfuse.json_values import JsonValue, to_json_value
-from digintlab_langfuse.scores import BooleanScore, NumericScore
+from digintlab_langfuse.scores import BooleanScore, NumericScore, ScoreTarget
 from digintlab_langfuse.spans import current_trace_id, observe_generation
 
 E2E_TIMEOUT_SECONDS = 120.0
 TRANSIENT_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
-_NO_OBSERVATION_NAMES: frozenset[str] = frozenset()
 pytestmark = [pytest.mark.e2e, pytest.mark.asyncio]
-
-
-@dataclass(frozen=True, slots=True)
-class _E2ESettings:
-    public_key: str
-    secret_key: str
-    base_url: str
-    allow_insecure_http: bool
-
-
-@dataclass(slots=True)
-class _LiveProject:
-    telemetry: LangfuseTelemetry
-    trace_ids: list[str] = field(default_factory=list)
-
-    def new_trace_id(self, run_id: str) -> str:
-        trace_id = Langfuse.create_trace_id(seed=f"authenticated-e2e:{run_id}")
-        self.trace_ids.append(trace_id)
-        return trace_id
 
 
 def _required_e2e_environment(name: str) -> str:
@@ -60,43 +38,35 @@ def _required_e2e_environment(name: str) -> str:
     return value
 
 
-def _e2e_settings() -> _E2ESettings:
-    if os.environ.get("RUN_LANGFUSE_E2E") != "1":
-        pytest.skip("set RUN_LANGFUSE_E2E=1 to run authenticated Langfuse tests")
-    return _E2ESettings(
-        public_key=_required_e2e_environment("LANGFUSE_E2E_PUBLIC_KEY"),
-        secret_key=_required_e2e_environment("LANGFUSE_E2E_SECRET_KEY"),
-        base_url=_required_e2e_environment("LANGFUSE_E2E_BASE_URL"),
-        allow_insecure_http=os.environ.get("LANGFUSE_E2E_ALLOW_INSECURE_HTTP") == "1",
-    )
-
-
 @asynccontextmanager
 async def _open_live_project(
+    run_id: str,
     *,
     sensitive_data_redaction: SensitiveDataRedactionConfig | None = None,
-) -> AsyncIterator[_LiveProject]:
-    settings = _e2e_settings()
+) -> AsyncIterator[tuple[LangfuseTelemetry, str]]:
+    if os.environ.get("RUN_LANGFUSE_E2E") != "1":
+        pytest.skip("set RUN_LANGFUSE_E2E=1 to run authenticated Langfuse tests")
     telemetry = init_langfuse_telemetry(
         LangfuseClientConfig(
-            public_key=settings.public_key,
-            secret_key=settings.secret_key,
-            base_url=settings.base_url,
+            public_key=_required_e2e_environment("LANGFUSE_E2E_PUBLIC_KEY"),
+            secret_key=_required_e2e_environment("LANGFUSE_E2E_SECRET_KEY"),
+            base_url=_required_e2e_environment("LANGFUSE_E2E_BASE_URL"),
             timeout=10,
             environment="digintlab-e2e",
             sample_rate=1.0,
-            debug=False,
             tracer_provider=TracerProvider(),
             sensitive_data_redaction=sensitive_data_redaction,
-            allow_insecure_http=settings.allow_insecure_http,
+            allow_insecure_http=os.environ.get("LANGFUSE_E2E_ALLOW_INSECURE_HTTP") == "1",
         )
     )
-    project = _LiveProject(telemetry=telemetry)
-    try:
+    async with telemetry:
         assert await asyncio.to_thread(telemetry.client.auth_check)
-        yield project
-    finally:
-        await _cleanup_live_project(project)
+        trace_id = Langfuse.create_trace_id(seed=f"authenticated-e2e:{run_id}")
+        try:
+            yield telemetry, trace_id
+        finally:
+            await telemetry.flush()
+            await _delete_live_trace(telemetry, trace_id)
 
 
 async def _delete_live_trace(telemetry: LangfuseTelemetry, trace_id: str) -> None:
@@ -119,71 +89,6 @@ async def _delete_live_trace(telemetry: LangfuseTelemetry, trace_id: str) -> Non
             return
 
 
-async def _cleanup_live_project(project: _LiveProject) -> None:
-    try:
-        await project.telemetry.flush()
-        for trace_id in project.trace_ids:
-            await _delete_live_trace(project.telemetry, trace_id)
-    finally:
-        await project.telemetry.shutdown()
-
-
-async def test_live_project_cleanup_flushes_and_retries_deletion_before_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
-    events: list[str] = []
-    delete_attempts = 0
-
-    async def delete_trace(_trace_id: str) -> None:
-        nonlocal delete_attempts
-        delete_attempts += 1
-        events.append("delete")
-        if delete_attempts == 1:
-            raise ApiError(status_code=404)
-
-    telemetry = MagicMock()
-    telemetry.flush = AsyncMock(side_effect=lambda: events.append("flush"))
-    telemetry.client.async_api.trace.delete = AsyncMock(side_effect=delete_trace)
-    telemetry.shutdown = AsyncMock(side_effect=lambda: events.append("shutdown"))
-    sleep = AsyncMock()
-    monkeypatch.setattr(asyncio, "sleep", sleep)
-
-    await _cleanup_live_project(_LiveProject(telemetry=telemetry, trace_ids=["trace-id"]))
-
-    assert events == ["flush", "delete", "delete", "shutdown"]
-    sleep.assert_awaited_once_with(0.5)
-    observation = MagicMock(input=None, output=None, metadata=None)
-    observations: dict[str, ObservationV2] = {"root": observation}
-
-    assert not _observations_ready(
-        observations,
-        expected_names=frozenset({"root"}),
-        required_input_names=frozenset({"root"}),
-    )
-
-    observation.input = {"ready": True}
-
-    assert _observations_ready(
-        observations,
-        expected_names=frozenset({"root"}),
-        required_input_names=frozenset({"root"}),
-    )
-    assert not _observations_ready(
-        observations,
-        expected_names=frozenset({"root"}),
-        required_output_names=frozenset({"root"}),
-        required_metadata_names=frozenset({"root"}),
-    )
-
-    observation.output = {"ready": True}
-    observation.metadata = {"ready": True}
-
-    assert _observations_ready(
-        observations,
-        expected_names=frozenset({"root"}),
-        required_output_names=frozenset({"root"}),
-        required_metadata_names=frozenset({"root"}),
-    )
-
-
 def _api_json_value(value: object) -> JsonValue:
     """Normalize the v2 API's raw JSON strings at the third-party boundary."""
     return to_json_value(json.loads(value) if isinstance(value, str) else value)
@@ -194,31 +99,13 @@ def _query_window() -> tuple[datetime, datetime]:
     return now - timedelta(minutes=15), now + timedelta(minutes=15)
 
 
-def _observations_ready(
-    observations: dict[str, ObservationV2],
-    *,
-    expected_names: frozenset[str],
-    required_input_names: frozenset[str] = _NO_OBSERVATION_NAMES,
-    required_output_names: frozenset[str] = _NO_OBSERVATION_NAMES,
-    required_metadata_names: frozenset[str] = _NO_OBSERVATION_NAMES,
-) -> bool:
-    if not expected_names <= observations.keys():
-        return False
-    return (
-        all(observations[name].input is not None for name in required_input_names)
-        and all(observations[name].output is not None for name in required_output_names)
-        and all(observations[name].metadata is not None for name in required_metadata_names)
-    )
-
-
 async def _wait_for_observations(
     telemetry: LangfuseTelemetry,
     *,
     trace_id: str,
     expected_names: frozenset[str],
-    required_input_names: frozenset[str] = _NO_OBSERVATION_NAMES,
-    required_output_names: frozenset[str] = _NO_OBSERVATION_NAMES,
-    required_metadata_names: frozenset[str] = _NO_OBSERVATION_NAMES,
+    require_input_and_metadata: str | None = None,
+    require_output: str | None = None,
     window_start: datetime,
     window_end: datetime,
 ) -> dict[str, ObservationV2]:
@@ -240,12 +127,13 @@ async def _wait_for_observations(
                 raise
         else:
             latest = {observation.name: observation for observation in observations if observation.name is not None}
-            if _observations_ready(
-                latest,
-                expected_names=expected_names,
-                required_input_names=required_input_names,
-                required_output_names=required_output_names,
-                required_metadata_names=required_metadata_names,
+            if (
+                expected_names <= latest.keys()
+                and (
+                    require_input_and_metadata is None
+                    or (latest[require_input_and_metadata].input is not None and latest[require_input_and_metadata].metadata is not None)
+                )
+                and (require_output is None or latest[require_output].output is not None)
             ):
                 return latest
         await asyncio.sleep(delay_seconds)
@@ -327,9 +215,8 @@ async def test_authenticated_trace_ingestion_and_opt_in_redaction() -> None:
     session_id = f"digintlab-e2e-session-{run_id}"
     fake_secret = f"synthetic-secret-{run_id}"
     window_start, window_end = _query_window()
-    async with _open_live_project(sensitive_data_redaction=SensitiveDataRedactionConfig()) as project:
-        trace_id = project.new_trace_id(run_id)
-        with project.telemetry.trace_call(
+    async with _open_live_project(run_id, sensitive_data_redaction=SensitiveDataRedactionConfig()) as (telemetry, trace_id):
+        with telemetry.trace_call(
             name=root_name,
             trace_name=root_name,
             trace_id=trace_id,
@@ -341,17 +228,16 @@ async def test_authenticated_trace_ingestion_and_opt_in_redaction() -> None:
             root_input={"probe": run_id, "password": fake_secret, "email": "synthetic@example.com"},
             root_metadata={"authorization": f"Bearer {fake_secret}"},
         ):
-            assert current_trace_id(project.telemetry.client) == trace_id
-            with project.telemetry.observe_node_span(child_name, enabled=True):
+            assert current_trace_id(telemetry.client) == trace_id
+            with telemetry.observe_node_span(child_name, enabled=True):
                 pass
 
-        await project.telemetry.flush()
+        await telemetry.flush()
         observations = await _wait_for_observations(
-            project.telemetry,
+            telemetry,
             trace_id=trace_id,
             expected_names=frozenset({root_name, child_name}),
-            required_input_names=frozenset({root_name}),
-            required_metadata_names=frozenset({root_name}),
+            require_input_and_metadata=root_name,
             window_start=window_start,
             window_end=window_end,
         )
@@ -373,9 +259,8 @@ async def test_sensitive_data_redaction_is_off_by_default_on_the_server() -> Non
     synthetic_canary = f"synthetic-canary-{run_id}"
     synthetic_email = f"synthetic-{run_id}@example.com"
     window_start, window_end = _query_window()
-    async with _open_live_project() as project:
-        trace_id = project.new_trace_id(run_id)
-        with project.telemetry.trace_call(
+    async with _open_live_project(run_id) as (telemetry, trace_id):
+        with telemetry.trace_call(
             name=root_name,
             trace_id=trace_id,
             session_id=session_id,
@@ -386,13 +271,12 @@ async def test_sensitive_data_redaction_is_off_by_default_on_the_server() -> Non
         ):
             pass
 
-        await project.telemetry.flush()
+        await telemetry.flush()
         observations = await _wait_for_observations(
-            project.telemetry,
+            telemetry,
             trace_id=trace_id,
             expected_names=frozenset({root_name}),
-            required_input_names=frozenset({root_name}),
-            required_metadata_names=frozenset({root_name}),
+            require_input_and_metadata=root_name,
             window_start=window_start,
             window_end=window_end,
         )
@@ -410,41 +294,42 @@ async def test_generation_guardrail_hierarchy_and_scores_materialize() -> None:
     trace_score_name = f"digintlab-e2e-confidence-{run_id}"
     span_score_name = f"digintlab-e2e-valid-{run_id}"
     window_start, window_end = _query_window()
-    async with _open_live_project() as project:
-        trace_id = project.new_trace_id(run_id)
+    async with _open_live_project(run_id) as (telemetry, trace_id):
         with (
-            project.telemetry.trace_call(
+            telemetry.trace_call(
                 name=names["root"],
                 trace_id=trace_id,
                 session_id=f"digintlab-e2e-session-{run_id}",
                 user_id="digintlab-e2e",
                 root_observation=True,
             ),
-            project.telemetry.observe_node_span(names["node"], enabled=True),
+            telemetry.observe_node_span(names["node"], enabled=True),
             observe_generation(
                 names["generation"],
                 model="digintlab-e2e-model",
                 observation_input={"prompt": run_id},
-                client_getter=lambda: project.telemetry.client,
+                client_getter=lambda: telemetry.client,
             ) as generation,
         ):
             assert generation is not None
             generation.update(output={"answer": run_id})
-            project.telemetry.score_current_trace(score=NumericScore(name=trace_score_name, value=0.91))
-            project.telemetry.score_current_span(score=BooleanScore(name=span_score_name, value=True))
-            project.telemetry.emit_guardrail_observation(names["guardrail"], output={"allowed": True})
+            telemetry.emit_score(score=NumericScore(name=trace_score_name, value=0.91), target=ScoreTarget(trace_id=trace_id))
+            telemetry.emit_score(
+                score=BooleanScore(name=span_score_name, value=True), target=ScoreTarget(trace_id=trace_id, observation_id=generation.id)
+            )
+            telemetry.emit_guardrail_observation(names["guardrail"], output={"allowed": True})
 
-        await project.telemetry.flush()
+        await telemetry.flush()
         observations = await _wait_for_observations(
-            project.telemetry,
+            telemetry,
             trace_id=trace_id,
             expected_names=frozenset(names.values()),
-            required_output_names=frozenset({names["generation"]}),
+            require_output=names["generation"],
             window_start=window_start,
             window_end=window_end,
         )
         scores = await _wait_for_scores(
-            project.telemetry,
+            telemetry,
             trace_id=trace_id,
             expected_names=frozenset({trace_score_name, span_score_name}),
             window_start=window_start,

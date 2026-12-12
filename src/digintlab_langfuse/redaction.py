@@ -1,15 +1,11 @@
 """Opt-in generic masking for common sensitive fields and PII strings."""
 
-from __future__ import annotations
-
 import json
 import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from functools import cache
-from typing import TYPE_CHECKING
 
 from langfuse.types import (
     AttributeValue,
@@ -20,18 +16,14 @@ from langfuse.types import (
     OtelSpanPatch,
 )
 
+from digintlab_langfuse.json_values import JsonValue
+
 __all__ = [
     "SensitiveDataRedactionConfig",
     "create_sensitive_data_mask",
     "create_sensitive_data_otel_mask",
     "redact_sensitive_data",
 ]
-
-if TYPE_CHECKING:
-    from presidio_analyzer import AnalyzerEngine
-    from presidio_anonymizer import AnonymizerEngine
-
-    from digintlab_langfuse.json_values import JsonValue
 
 DEFAULT_SENSITIVE_FIELD_NAMES = frozenset(
     {
@@ -45,11 +37,13 @@ DEFAULT_SENSITIVE_FIELD_NAMES = frozenset(
         "credentials",
         "password",
         "private_key",
+        "proxy_authorization",
         "refresh_token",
         "secret",
         "secret_key",
         "ssws",
         "token",
+        "x_api_key",
     }
 )
 DEFAULT_PII_ENTITIES = frozenset(
@@ -104,76 +98,26 @@ class SensitiveDataRedactionConfig:
         object.__setattr__(self, "pii_entities", normalized_entities)
         if not normalized_entities:
             return
-        supported_entities = frozenset(_presidio_analyzer().get_supported_entities("en"))
+        try:
+            from digintlab_langfuse._pii import analyzer
+        except ModuleNotFoundError as error:
+            raise RuntimeError(_REDACTION_EXTRA_ERROR) from error
+
+        supported_entities = frozenset(analyzer().get_supported_entities("en"))
         if unsupported_entities := normalized_entities - supported_entities:
             names = ", ".join(sorted(unsupported_entities))
             message = f"Unsupported Presidio entities: {names}."
             raise ValueError(message)
 
 
-@cache
-def _presidio_analyzer() -> AnalyzerEngine:
-    """Return the process-wide local analyzer without loading an NLP model."""
-    try:
-        from presidio_analyzer import AnalyzerEngine
-        from presidio_analyzer.nlp_engine import NoOpNlpEngine
-        from presidio_analyzer.predefined_recognizers import EmailRecognizer
-        from tldextract import TLDExtract
-    except ModuleNotFoundError as error:
-        raise RuntimeError(_REDACTION_EXTRA_ERROR) from error
-
-    domain_extractor = TLDExtract(cache_dir=None, suffix_list_urls=())
-
-    class OfflineEmailRecognizer(EmailRecognizer):
-        def __init__(self) -> None:
-            super().__init__(name="OfflineEmailRecognizer")
-
-        def validate_result(self, pattern_text: str) -> bool:
-            return domain_extractor(pattern_text).fqdn != ""
-
-    nlp_engine = NoOpNlpEngine(models=[{"lang_code": "en", "model_name": "no-op"}])
-    analyzer = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["en"])
-    analyzer.registry.remove_recognizer("EmailRecognizer", language="en")
-    analyzer.registry.add_recognizer(OfflineEmailRecognizer())
-    return analyzer
-
-
-@cache
-def _presidio_anonymizer() -> AnonymizerEngine:
-    """Return the process-wide Presidio anonymizer."""
-    try:
-        from presidio_anonymizer import AnonymizerEngine
-    except ModuleNotFoundError as error:
-        raise RuntimeError(_REDACTION_EXTRA_ERROR) from error
-    return AnonymizerEngine()  # type: ignore[no-untyped-call]  # Presidio's constructor lacks annotations.
-
-
-def _redact_pii(value: str, config: SensitiveDataRedactionConfig) -> str:
-    if not config.pii_entities:
-        return value
-    results = _presidio_analyzer().analyze(
-        text=value,
-        language="en",
-        entities=sorted(config.pii_entities),
-        score_threshold=config.pii_score_threshold,
-    )
-    if not results:
-        return value
-    anonymizer = _presidio_anonymizer()
-    from presidio_anonymizer.entities import OperatorConfig
-    from presidio_anonymizer.entities import RecognizerResult as AnonymizerRecognizerResult
-
-    anonymizer_results = [
-        AnonymizerRecognizerResult(entity_type=result.entity_type, start=result.start, end=result.end, score=result.score) for result in results
-    ]
-    operators = {"DEFAULT": OperatorConfig("replace", {"new_value": config.replacement})}
-    return anonymizer.anonymize(text=value, analyzer_results=anonymizer_results, operators=operators).text
-
-
 def _redact_string(value: str, config: SensitiveDataRedactionConfig) -> str:
     if config.redact_bearer_tokens:
         value = _BEARER_PATTERN.sub(lambda _match: config.replacement, value)
-    return _redact_pii(value, config)
+    if not config.pii_entities:
+        return value
+    from digintlab_langfuse._pii import redact_pii
+
+    return redact_pii(value, config)
 
 
 def _is_sensitive_field_name(name: str, config: SensitiveDataRedactionConfig) -> bool:
@@ -185,7 +129,7 @@ def _is_sensitive_field_name(name: str, config: SensitiveDataRedactionConfig) ->
 
 def _redact_text(value: str, config: SensitiveDataRedactionConfig) -> str:
     """Redact a string, parsing embedded JSON documents so their credential fields are masked too."""
-    if not value.lstrip().startswith(("{", "[")):
+    if not value.lstrip().startswith(("{", "[", '"')):
         return _redact_string(value, config)
     try:
         parsed = json.loads(value)
@@ -239,6 +183,9 @@ def _redact_otel_attribute(
 ) -> str | tuple[str, ...] | None:
     """Return a safe replacement, or None when no attribute patch is needed."""
     if _is_sensitive_field_name(name, config):
+        # Langfuse v5 expects one JSON document per metadata attribute, even for strings.
+        if name.startswith(("langfuse.trace.metadata.", "langfuse.observation.metadata.")):
+            return json.dumps(config.replacement, ensure_ascii=False)
         return config.replacement
     if isinstance(value, str):
         redacted = _redact_text(value, config)

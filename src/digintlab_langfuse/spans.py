@@ -1,41 +1,27 @@
-"""Langfuse observation helpers backed by context-local active-parent state.
-
-`observe_node_span()` opens observations and keeps their handles in context-local active-parent state. Other helpers read that state, emit guardrail
-observations, return the current trace id, and redact credential fields from instrumented HTTP spans.
-"""
+"""Context-local Langfuse observations and HTTPX request hooks."""
 
 import logging
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 
-from langfuse import (
-    Langfuse,
-    LangfuseAgent,
-    LangfuseChain,
-    LangfuseEmbedding,
-    LangfuseEvaluator,
-    LangfuseGeneration,
-    LangfuseGuardrail,
-    LangfuseRetriever,
-    LangfuseSpan,
-    LangfuseTool,
-    get_client,
-)
+from langfuse import Langfuse, LangfuseGeneration, get_client
 from langfuse.api.commons.types import ObservationLevel
 from langfuse.model import ChatPromptClient, TextPromptClient
 from langfuse.types import TraceContext
 from opentelemetry.instrumentation.httpx import RequestInfo
-from opentelemetry.trace import Span
+from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.trace import Span, get_current_span
 
-from digintlab_langfuse._reliability import fail_open_context
+from digintlab_langfuse._reliability import Observation, fail_open_context, suppress_telemetry_errors
 from digintlab_langfuse.json_values import JsonValue, to_json_value
 
 __all__ = [
     "ObservationKind",
+    "ObservationLevel",
     "TraceRuntimeContext",
     "active_parent_observation_id",
     "current_trace_id",
@@ -49,17 +35,6 @@ __all__ = [
 
 OBSERVATION_STATUS_MESSAGE_MAX_CHARS = 200
 logger = logging.getLogger(__name__)
-type _NodeObservation = (
-    LangfuseSpan
-    | LangfuseGeneration
-    | LangfuseEmbedding
-    | LangfuseAgent
-    | LangfuseTool
-    | LangfuseChain
-    | LangfuseRetriever
-    | LangfuseEvaluator
-    | LangfuseGuardrail
-)
 
 
 class ObservationKind(StrEnum):
@@ -79,7 +54,7 @@ class ObservationKind(StrEnum):
 @dataclass(slots=True)
 class _ActiveParentObservation:
     client: Langfuse
-    observation: _NodeObservation
+    observation: Observation
     active: bool = True
 
 
@@ -106,9 +81,9 @@ class TraceRuntimeContext:
             return TraceContext(trace_id=self.trace_id, parent_span_id=self.parent_observation_id)
         return TraceContext(trace_id=self.trace_id)
 
-    def as_litellm_metadata(self) -> dict[str, str]:
-        """Return string metadata suitable for LiteLLM/OpenAI-compatible forwarding."""
-        metadata = {str(key): str(value) for key, value in (self.metadata or {}).items() if value is not None}
+    def as_litellm_metadata(self) -> dict[str, JsonValue]:
+        """Return proxy trace metadata while preserving structured JSON values."""
+        metadata = dict(self.metadata or {})
         metadata["existing_trace_id"] = self.trace_id
         metadata["trace_id"] = self.trace_id
         if self.run_id:
@@ -123,28 +98,26 @@ class TraceRuntimeContext:
         return metadata
 
 
-def _shares_langfuse_owner(client: Langfuse, candidate: object) -> bool:
+def _shares_langfuse_owner(client: Langfuse, candidate: Langfuse) -> bool:
     if client is candidate:
         return True
-    if not isinstance(candidate, Langfuse):
-        return False
-    resources = client._resources  # noqa: SLF001 - exact-pinned SDK facades share this owner.
+    resources = client._resources  # noqa: SLF001 - SDK facades for the same project share this owner.
     return resources is not None and resources is candidate._resources  # noqa: SLF001
 
 
-def active_parent_observation_id(client: object | None = None) -> str | None:
+def active_parent_observation_id(client: Langfuse | None = None) -> str | None:
     """Return the active node observation id when it belongs to the requested client."""
-    parent = _active_parent_observation()
-    if parent is None or (client is not None and not _shares_langfuse_owner(parent.client, client)):
-        return None
-    observation_id = parent.observation.id
-    return observation_id if isinstance(observation_id, str) and observation_id else None
+    parent = _active_parent_observation(client)
+    return parent.id if parent is not None else None
 
 
 def current_trace_id(client: Langfuse) -> str | None:
     """Return the active Langfuse trace id, or None when no trace is active."""
-    trace_id = client.get_current_trace_id()
-    return trace_id if isinstance(trace_id, str) and trace_id else None
+    # Async tasks can inherit an SDK span that ends before the task runs.
+    span = get_current_span()
+    if isinstance(span, ReadableSpan) and span.end_time is not None:
+        return None
+    return client.get_current_trace_id()
 
 
 def trace_runtime_context(
@@ -160,11 +133,9 @@ def trace_runtime_context(
     if trace_id is None:
         return None
 
-    raw_current_observation_id = client.get_current_observation_id()
-    current_observation_id = raw_current_observation_id if isinstance(raw_current_observation_id, str) and raw_current_observation_id else None
     return TraceRuntimeContext(
         trace_id=trace_id,
-        parent_observation_id=active_parent_observation_id(client) or current_observation_id,
+        parent_observation_id=active_parent_observation_id(client) or client.get_current_observation_id(),
         session_id=session_id,
         user_id=user_id,
         run_id=run_id,
@@ -172,18 +143,25 @@ def trace_runtime_context(
     )
 
 
-def _active_parent_observation() -> _ActiveParentObservation | None:
+def _active_parent_observation(client: Langfuse | None = None) -> Observation | None:
     parent = _active_parent_observation_context.get()
-    return parent if parent is not None and parent.active else None
+    if parent is None or not parent.active:
+        return None
+    if client is not None and not _shares_langfuse_owner(parent.client, client):
+        return None
+    # An explicitly continued trace can replace the SDK context inside an open node.
+    if current_trace_id(parent.client) != parent.observation.trace_id:
+        return None
+    return parent.observation
 
 
-def _start_current_node_observation(
-    client: Langfuse,
-    *,
-    name: str,
-    kind: ObservationKind,
-) -> AbstractContextManager[_NodeObservation]:
-    return client.start_as_current_observation(name=name, as_type=kind.value)
+def _traced_client(*, enabled: bool, client_getter: Callable[[], Langfuse] | None) -> Langfuse | None:
+    if enabled:
+        with suppress_telemetry_errors(logger, "Langfuse trace lookup"):
+            client = (client_getter or get_client)()
+            if current_trace_id(client):
+                return client
+    return None
 
 
 @contextmanager
@@ -196,26 +174,15 @@ def observe_node_span(
 ) -> Iterator[None]:
     """Open a Langfuse observation for an application graph node.
 
-    The context manager yields without opening an observation when disabled or when the client has no current trace id. Exceptions update the
-    observation level/status before being re-raised. Telemetry lifecycle failures are logged and fail open.
+    Disabled nodes and nodes without an active trace run unobserved. Application exceptions propagate after marking the node as failed.
     """
-    if not enabled:
-        yield
-        return
-
-    try:
-        lf = (client_getter or get_client)()
-        trace_id = current_trace_id(lf)
-    except Exception:
-        logger.exception("Failed to prepare Langfuse node observation")
-        yield
-        return
-    if not trace_id:
+    lf = _traced_client(enabled=enabled, client_getter=client_getter)
+    if lf is None:
         yield
         return
 
     with fail_open_context(
-        lambda: _start_current_node_observation(lf, name=name, kind=kind),
+        lambda: lf.start_as_current_observation(name=name, as_type=kind.value),
         logger=logger,
         operation="Langfuse node observation lifecycle",
     ) as span:
@@ -226,12 +193,6 @@ def observe_node_span(
         token = _active_parent_observation_context.set(parent)
         try:
             yield
-        except BaseException as exc:
-            try:
-                span.update(level=ObservationLevel.ERROR.value, status_message=str(exc)[:OBSERVATION_STATUS_MESSAGE_MAX_CHARS])
-            except Exception:
-                logger.exception("Failed to update Langfuse node observation after application error")
-            raise
         finally:
             parent.active = False
             _active_parent_observation_context.reset(token)
@@ -255,18 +216,8 @@ def observe_generation(
     client_getter: Callable[[], Langfuse] | None = None,
 ) -> Iterator[LangfuseGeneration | None]:
     """Open a generation observation and yield the SDK handle for optional updates."""
-    if not enabled:
-        yield None
-        return
-
-    try:
-        lf = (client_getter or get_client)()
-        trace_id = current_trace_id(lf)
-    except Exception:
-        logger.exception("Failed to prepare Langfuse generation observation")
-        yield None
-        return
-    if not trace_id:
+    lf = _traced_client(enabled=enabled, client_getter=client_getter)
+    if lf is None:
         yield None
         return
 
@@ -289,17 +240,7 @@ def observe_generation(
         logger=logger,
         operation="Langfuse generation observation lifecycle",
     ) as generation:
-        if generation is None:
-            yield None
-            return
-        try:
-            yield generation
-        except BaseException as exc:
-            try:
-                generation.update(level=ObservationLevel.ERROR.value, status_message=str(exc)[:OBSERVATION_STATUS_MESSAGE_MAX_CHARS])
-            except Exception:
-                logger.exception("Failed to update Langfuse generation observation after application error")
-            raise
+        yield generation
 
 
 def emit_guardrail_observation(
@@ -313,20 +254,16 @@ def emit_guardrail_observation(
 ) -> None:
     """Emit a short-lived guardrail observation under the active node.
 
-    The function returns without emitting when there is no active parent observation or no current trace id. Telemetry lifecycle failures are logged
-    and fail open.
+    Skip emission when the current trace has no active node owned by the requested client.
     """
-    try:
-        parent = _active_parent_observation()
+    with suppress_telemetry_errors(logger, "Langfuse guardrail emission"):
+        if _active_parent_observation_context.get() is None:
+            return
+        parent = _active_parent_observation((client_getter or get_client)())
         if parent is None:
             return
-
-        lf = (client_getter or get_client)()
-        if not _shares_langfuse_owner(parent.client, lf) or current_trace_id(lf) is None:
-            return
-
         status = status_message[:OBSERVATION_STATUS_MESSAGE_MAX_CHARS] if status_message else None
-        span = parent.observation.start_observation(
+        span = parent.start_observation(
             name=name,
             as_type=ObservationKind.GUARDRAIL.value,
             input=observation_input,
@@ -335,8 +272,6 @@ def emit_guardrail_observation(
             status_message=status,
         )
         span.end()
-    except Exception:
-        logger.exception("Failed to emit Langfuse guardrail observation")
 
 
 def scrub_auth_header(span: Span, request: RequestInfo) -> None:

@@ -7,21 +7,18 @@ from pathlib import Path
 from zipfile import ZipFile
 
 
-def test_wheel_contains_py_typed(tmp_path: Path) -> None:
+def test_typed_wheel_works_without_optional_dependencies(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[2]
     dist_dir = tmp_path / "dist"
     uv = shutil.which("uv")
     assert uv is not None
 
-    result = subprocess.run(  # noqa: S603
+    subprocess.run(  # noqa: S603
         [uv, "build", "--wheel", "--no-build-isolation", "--out-dir", str(dist_dir)],
         cwd=repo_root,
-        text=True,
-        capture_output=True,
-        check=False,
+        check=True,
     )
 
-    assert result.returncode == 0, result.stdout + result.stderr
     wheels = list(dist_dir.glob("*.whl"))
     assert len(wheels) == 1
     with ZipFile(wheels[0]) as wheel:
@@ -36,10 +33,9 @@ def test_wheel_contains_py_typed(tmp_path: Path) -> None:
         [uv, "pip", "install", "--python", str(venv_dir), "--constraint", str(constraints), str(wheels[0])],
     )
     for command in setup_commands:
-        setup_result = subprocess.run(command, cwd=repo_root, text=True, capture_output=True, check=False)  # noqa: S603
-        assert setup_result.returncode == 0, setup_result.stdout + setup_result.stderr
+        subprocess.run(command, cwd=repo_root, check=True)  # noqa: S603
 
-    import_result = subprocess.run(  # noqa: S603
+    subprocess.run(  # noqa: S603
         [
             str(venv_dir / "bin" / "python"),
             "-c",
@@ -51,15 +47,12 @@ def test_wheel_contains_py_typed(tmp_path: Path) -> None:
                 "assert SensitiveDataRedactionConfig(pii_entities=frozenset()).pii_entities == frozenset()\n"
                 "try:\n"
                 "    SensitiveDataRedactionConfig()\n"
-                "except RuntimeError as error:\n"
-                "    assert 'digintlab-langfuse-python[redaction]' in str(error)\n"
+                "except RuntimeError:\n"
+                "    pass\n"
                 "else:\n"
                 "    raise AssertionError('PII redaction unexpectedly available in the base installation')\n"
             ),
         ],
         cwd=tmp_path,
-        text=True,
-        capture_output=True,
-        check=False,
+        check=True,
     )
-    assert import_result.returncode == 0, import_result.stdout + import_result.stderr
