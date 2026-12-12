@@ -33,7 +33,6 @@ dependencies = [
 redaction = [
   "presidio-analyzer==2.2.366",
   "presidio-anonymizer==2.2.366",
-  "spacy==3.8.18",
   "tldextract>=5.3.2,<6",
 ]
 
@@ -80,22 +79,15 @@ line-length = 150
 target-version = "py313"
 
 [tool.ruff.lint]
-fixable = ["ALL"]
-unfixable = []
 select = ["ALL"]
 ignore = [
   "CPY001",
   "D1",
   "D2",
   "D4",
-  "ANN",
   "COM812",
   "ISC001",
-  "PLC0415",
-  "PLR2004",
   "PLR0913",
-  "S101",
-  "FBT",
 ]
 
 [tool.ruff.format]
@@ -104,14 +96,9 @@ docstring-code-format = true
 [tool.ruff.lint.isort]
 case-sensitive = true
 
-[tool.ruff.lint.mccabe]
-max-complexity = 10
-
-[tool.ruff.lint.pycodestyle]
-max-line-length = 150
-
 [tool.ruff.lint.per-file-ignores]
-"tests/**/*.py" = ["S101", "S105", "S106", "D", "SLF001", "T201"]
+"src/digintlab_langfuse/redaction.py" = ["PLC0415"]  # Optional PII dependencies.
+"tests/**/*.py" = ["S101", "S105", "S106", "D", "SLF001", "PLR2004"]
 
 [tool.mypy]
 python_version = "3.13"
@@ -119,9 +106,12 @@ strict = true
 pretty = true
 show_error_codes = true
 show_error_context = true
-implicit_reexport = true
-namespace_packages = true
 mypy_path = "src"
+
+# The generated SDK imports StrEnum without explicitly re-exporting it.
+[[tool.mypy.overrides]]
+module = "langfuse.api.core.enum"
+implicit_reexport = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

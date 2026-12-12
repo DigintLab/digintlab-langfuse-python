@@ -5,7 +5,6 @@ import pytest
 
 from digintlab_langfuse.redaction import (
     SensitiveDataRedactionConfig,
-    _presidio_analyzer,
     redact_sensitive_data,
 )
 
@@ -52,15 +51,6 @@ def test_presidio_score_threshold_must_be_a_probability(score_threshold: float) 
         SensitiveDataRedactionConfig(pii_score_threshold=score_threshold)
 
 
-def test_presidio_analyzer_does_not_load_an_nlp_model() -> None:
-    from presidio_analyzer.nlp_engine import NoOpNlpEngine
-
-    analyzer = _presidio_analyzer()
-
-    assert analyzer is _presidio_analyzer()
-    assert isinstance(analyzer.nlp_engine, NoOpNlpEngine)
-
-
 def test_importing_package_does_not_eagerly_load_presidio() -> None:
     result = subprocess.run(
         [
@@ -76,16 +66,17 @@ def test_importing_package_does_not_eagerly_load_presidio() -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_presidio_email_validation_uses_the_bundled_suffix_snapshot() -> None:
-    email_recognizers = [recognizer for recognizer in _presidio_analyzer().registry.recognizers if "EMAIL_ADDRESS" in recognizer.supported_entities]
-
-    assert [type(recognizer).__name__ for recognizer in email_recognizers] == ["OfflineEmailRecognizer"]
-
-
 def test_presidio_entity_names_are_validated_and_normalized() -> None:
     config = SensitiveDataRedactionConfig(pii_entities=frozenset({" email_address "}))
 
     assert config.pii_entities == frozenset({"EMAIL_ADDRESS"})
 
-    with pytest.raises(ValueError, match="Unsupported Presidio entities: UNKNOWN"):
+    with pytest.raises(ValueError, match="UNKNOWN"):
         SensitiveDataRedactionConfig(pii_entities=frozenset({"UNKNOWN"}))
+
+
+def test_nested_header_and_credential_values_are_masked() -> None:
+    config = SensitiveDataRedactionConfig(pii_entities=frozenset())
+    assert redact_sensitive_data(
+        [{"headers": {"X-API-Key": "private", "Proxy-Authorization": "Basic private"}, "accessToken": "private"}], config
+    ) == [{"headers": {"X-API-Key": "[REDACTED]", "Proxy-Authorization": "[REDACTED]"}, "accessToken": "[REDACTED]"}]

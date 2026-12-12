@@ -1,45 +1,67 @@
-"""Internal fail-open context handling for runtime telemetry operations."""
+"""Keep telemetry errors and application exceptions separate."""
 
 import logging
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
-from typing import Never
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 
+from langfuse import (
+    LangfuseAgent,
+    LangfuseChain,
+    LangfuseEmbedding,
+    LangfuseEvaluator,
+    LangfuseGeneration,
+    LangfuseGuardrail,
+    LangfuseRetriever,
+    LangfuseSpan,
+    LangfuseTool,
+)
 
-def _raise_application_error(error: BaseException) -> Never:
-    raise error.with_traceback(error.__traceback__)
+type Observation = (
+    LangfuseSpan
+    | LangfuseGeneration
+    | LangfuseEmbedding
+    | LangfuseAgent
+    | LangfuseTool
+    | LangfuseChain
+    | LangfuseRetriever
+    | LangfuseEvaluator
+    | LangfuseGuardrail
+)
 
 
 @contextmanager
-def fail_open_context[TValue](
-    start: Callable[[], AbstractContextManager[TValue]],
+def suppress_telemetry_errors(logger: logging.Logger, operation: str) -> Iterator[None]:
+    """Report a dropped operation without logging a potentially sensitive exception payload."""
+    try:
+        yield
+    except Exception as error:  # noqa: BLE001 - any SDK failure is recoverable here, cancellation propagates.
+        logger.warning("%s failed (%s)", operation, type(error).__name__)
+
+
+@contextmanager
+def fail_open_context[T: Observation | None](
+    start: Callable[[], AbstractContextManager[T]],
     *,
     logger: logging.Logger,
     operation: str,
-) -> Iterator[TValue | None]:
-    """Run a telemetry context without allowing its failures to replace application behavior."""
-    application_error: BaseException | None = None
-    body_started = False
+) -> Iterator[T | None]:
+    """Run the body once, even when starting or closing telemetry fails."""
+    stack = ExitStack()
     try:
-        with start() as value:
-            body_started = True
-            try:
-                yield value
-            except BaseException as exc:
-                application_error = exc
-                raise
-        if application_error is not None:
-            _raise_application_error(application_error)
-    except BaseException as exc:
-        if application_error is not None:
-            if exc is application_error:
-                raise
-            if not isinstance(exc, Exception):
-                raise
-            logger.exception("%s failed while handling an application error", operation)
-            _raise_application_error(application_error)
-        if not isinstance(exc, Exception):
-            raise
-        logger.exception("%s failed", operation)
-        if not body_started:
-            yield None
+        observation = stack.enter_context(start())
+    except Exception as error:  # noqa: BLE001 - the caller must still run.
+        logger.warning("%s failed to start (%s)", operation, type(error).__name__)
+        yield None
+        return
+
+    try:
+        yield observation
+    except BaseException as error:
+        if observation is not None:
+            with suppress_telemetry_errors(logger, f"{operation} error update"):
+                observation.update(level="ERROR", status_message=type(error).__name__)
+        raise
+    finally:
+        # Passing the application exception to OTel would export its message and traceback as an unmaskable event.
+        with suppress_telemetry_errors(logger, f"{operation} close"):
+            stack.close()

@@ -1,49 +1,35 @@
 """Langfuse SDK client construction, lifecycle, and instrumentation helpers."""
 
-import asyncio
 import logging
 import math
 import os
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
-from typing import Self, TypedDict
+from types import TracebackType
+from typing import Self
 
 import httpx
-from langchain_core.callbacks import BaseCallbackHandler
 from langfuse import Langfuse, propagate_attributes
+from langfuse._client.resource_manager import LangfuseResourceManager
 from langfuse.langchain import CallbackHandler as LangfuseCallbackHandler
-from langfuse.types import MaskFunction, MaskOtelSpansFunction, TraceContext
+from langfuse.types import MaskFunction, MaskOtelSpansFunction
+from opentelemetry import context as otel_context
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SpanExporter
 
 from digintlab_langfuse._instrumentation import ProcessInstrumentation
-from digintlab_langfuse._lifecycle import (
-    DEFAULT_OPERATION_TIMEOUT_SECONDS,
-    flush_client,
-    initialize_client,
-    shutdown_client,
-    shutdown_failed_client,
-    shutdown_started,
-    validate_operation_timeout,
-)
-from digintlab_langfuse._reliability import fail_open_context
-from digintlab_langfuse.callbacks import ToolObservationResult, ToolSpanCallback
+from digintlab_langfuse._lifecycle import ClientLifecycle
+from digintlab_langfuse._reliability import Observation, fail_open_context
+from digintlab_langfuse.callbacks import ToolObservationResult, ToolSpanCallback, _GenerationCallback
 from digintlab_langfuse.json_values import JsonValue, to_json_value
 from digintlab_langfuse.litellm import with_litellm_proxy_trace_metadata
 from digintlab_langfuse.redaction import SensitiveDataRedactionConfig, create_sensitive_data_mask, create_sensitive_data_otel_mask
-from digintlab_langfuse.scores import (
-    DEFAULT_SCORE_TARGET,
-    Score,
-    ScoreTarget,
-    ScoreValue,
-    emit_score,
-    score_current_span,
-    score_current_trace,
-)
+from digintlab_langfuse.scores import Score, ScoreTarget
 from digintlab_langfuse.spans import (
     ObservationKind,
     TraceRuntimeContext,
+    _active_parent_observation_context,
     observe_node_span,
 )
 from digintlab_langfuse.spans import (
@@ -58,37 +44,12 @@ logger = logging.getLogger(__name__)
 __all__ = ["LangfuseClientConfig", "LangfuseTelemetry", "init_langfuse_telemetry"]
 
 
-class _LangfuseInitKwargs(TypedDict):
-    """Keyword arguments forwarded to the Langfuse SDK client."""
-
-    public_key: str
-    secret_key: str
-    base_url: str | None
-    timeout: int | None
-    debug: bool
-    environment: str | None
-    release: str | None
-    flush_at: int | None
-    flush_interval: float | None
-    sample_rate: float | None
-    mask: MaskFunction | None
-    mask_otel_spans: MaskOtelSpansFunction | None
-    httpx_client: httpx.Client | None
-    should_export_span: Callable[[ReadableSpan], bool] | None
-    tracer_provider: TracerProvider | None
-    span_exporter: SpanExporter | None
-
-
 def _validate_endpoint_url(base_url: str | None, *, allow_insecure_http: bool) -> None:
     """Enforce endpoint security even when using Langfuse's environment defaults."""
-    effective_base_url = base_url
-    if effective_base_url is None:
-        effective_base_url = os.environ.get("LANGFUSE_BASE_URL") or os.environ.get("LANGFUSE_HOST")
-    if effective_base_url is None:
+    if base_url is None:
         return
-
-    url = httpx.URL(effective_base_url)
-    if url.host is None or url.scheme not in {"http", "https"}:
+    url = httpx.URL(base_url)
+    if not url.host or url.scheme not in {"http", "https"}:
         message = "Langfuse base_url must be an absolute HTTP(S) URL."
         raise ValueError(message)
     if url.scheme != "https" and not allow_insecure_http:
@@ -98,7 +59,12 @@ def _validate_endpoint_url(base_url: str | None, *, allow_insecure_http: bool) -
 
 @dataclass(frozen=True, slots=True)
 class LangfuseClientConfig:
-    """Configuration required to initialize the Langfuse SDK client."""
+    """SDK options and process policies.
+
+    The endpoint defaults to LANGFUSE_BASE_URL, then LANGFUSE_HOST, then the SDK default. HTTP requires explicit opt-in.
+
+    Flush and shutdown timeouts limit the caller's wait in seconds. The SDK request timeout is independent. Masking is opt-in.
+    """
 
     public_key: str
     secret_key: str = field(repr=False)
@@ -109,7 +75,6 @@ class LangfuseClientConfig:
     sample_rate: float | None = None
     flush_at: int | None = None
     flush_interval: float | None = None
-    debug: bool = False
     mask: MaskFunction | None = None
     mask_otel_spans: MaskOtelSpansFunction | None = None
     httpx_client: httpx.Client | None = None
@@ -119,8 +84,8 @@ class LangfuseClientConfig:
     redact_http_auth_headers: bool = False
     sensitive_data_redaction: SensitiveDataRedactionConfig | None = None
     allow_insecure_http: bool = False
-    flush_timeout_seconds: float = DEFAULT_OPERATION_TIMEOUT_SECONDS
-    shutdown_timeout_seconds: float = DEFAULT_OPERATION_TIMEOUT_SECONDS
+    flush_timeout_seconds: float = 30.0
+    shutdown_timeout_seconds: float = 30.0
 
     def __post_init__(self) -> None:
         """Validate process-level client configuration before allocating SDK resources."""
@@ -137,100 +102,64 @@ class LangfuseClientConfig:
         if self.flush_interval is not None and (not math.isfinite(self.flush_interval) or self.flush_interval <= 0):
             message = "Langfuse flush_interval must be finite and greater than zero."
             raise ValueError(message)
-        if self.sample_rate is not None and not 0 <= self.sample_rate <= 1:
-            message = "Langfuse sample_rate must be between zero and one."
-            raise ValueError(message)
-        validate_operation_timeout(self.flush_timeout_seconds)
-        validate_operation_timeout(self.shutdown_timeout_seconds)
+        for timeout in (self.flush_timeout_seconds, self.shutdown_timeout_seconds):
+            if not math.isfinite(timeout) or timeout <= 0:
+                message = "Telemetry operation timeouts must be finite and greater than zero."
+                raise ValueError(message)
         if self.sensitive_data_redaction is not None and (self.mask is not None or self.mask_otel_spans is not None):
             message = "Pass sensitive_data_redaction or custom mask hooks, not both."
             raise ValueError(message)
 
 
 def _init_langfuse_client(config: LangfuseClientConfig) -> Langfuse:
-    """Initialize the sole Langfuse SDK resource owner for one public key."""
-    mask = create_sensitive_data_mask(config.sensitive_data_redaction) if config.sensitive_data_redaction is not None else config.mask
-    mask_otel_spans = (
-        create_sensitive_data_otel_mask(config.sensitive_data_redaction) if config.sensitive_data_redaction is not None else config.mask_otel_spans
+    base_url = config.base_url
+    if base_url is None:
+        # Environment settings can change after the config was validated.
+        base_url = os.environ.get("LANGFUSE_BASE_URL") or os.environ.get("LANGFUSE_HOST")
+        _validate_endpoint_url(base_url, allow_insecure_http=config.allow_insecure_http)
+    mask = config.mask
+    mask_otel_spans = config.mask_otel_spans
+    if config.sensitive_data_redaction is not None:
+        mask = create_sensitive_data_mask(config.sensitive_data_redaction)
+        mask_otel_spans = create_sensitive_data_otel_mask(config.sensitive_data_redaction)
+    return Langfuse(
+        public_key=config.public_key,
+        secret_key=config.secret_key,
+        base_url=base_url,
+        timeout=config.timeout,
+        environment=config.environment,
+        release=config.release,
+        flush_at=config.flush_at,
+        flush_interval=config.flush_interval,
+        sample_rate=config.sample_rate,
+        mask=mask,
+        mask_otel_spans=mask_otel_spans,
+        httpx_client=config.httpx_client,
+        should_export_span=config.should_export_span,
+        tracer_provider=config.tracer_provider,
+        span_exporter=config.span_exporter,
     )
-    kwargs: _LangfuseInitKwargs = {
-        "public_key": config.public_key,
-        "secret_key": config.secret_key,
-        "base_url": config.base_url,
-        "timeout": config.timeout,
-        "debug": config.debug,
-        "environment": config.environment,
-        "release": config.release,
-        "flush_at": config.flush_at,
-        "flush_interval": config.flush_interval,
-        "sample_rate": config.sample_rate,
-        "mask": mask,
-        "mask_otel_spans": mask_otel_spans,
-        "httpx_client": config.httpx_client,
-        "should_export_span": config.should_export_span,
-        "tracer_provider": config.tracer_provider,
-        "span_exporter": config.span_exporter,
-    }
-    return initialize_client(config.public_key, lambda: Langfuse(**kwargs))
 
 
 class LangfuseTelemetry:
-    """Own one Langfuse client plus optional process-wide instrumentation.
+    """Process owner created by init_langfuse_telemetry. Reuse across requests."""
 
-    Instances keep the SDK client, a LangChain callback handler, optional instrumentors, and the `_instrumented` flag used by `instrument()` and
-    `uninstrument()`.
-    """
-
-    def __init__(
-        self,
-        client: Langfuse,
-        *,
-        public_key: str,
-        instrument_httpx: bool,
-        instrument_botocore: bool,
-        tracer_provider: TracerProvider | None = None,
-        redact_http_auth_headers: bool = False,
-        flush_timeout_seconds: float = DEFAULT_OPERATION_TIMEOUT_SECONDS,
-        shutdown_timeout_seconds: float = DEFAULT_OPERATION_TIMEOUT_SECONDS,
-    ) -> None:
-        validate_operation_timeout(flush_timeout_seconds)
-        validate_operation_timeout(shutdown_timeout_seconds)
+    def __init__(self, client: Langfuse, *, config: LangfuseClientConfig, instrumentation: ProcessInstrumentation) -> None:
         self.client = client
-        self._langchain_handler = LangfuseCallbackHandler(public_key=public_key)
-        self._instrumentation = ProcessInstrumentation(
-            instrument_httpx=instrument_httpx,
-            instrument_botocore=instrument_botocore,
-            tracer_provider=tracer_provider,
-            redact_http_auth_headers=redact_http_auth_headers,
-        )
-        self._flush_timeout_seconds = flush_timeout_seconds
-        self._shutdown_timeout_seconds = shutdown_timeout_seconds
-        self._client_shutdown = False
-        self._shutdown_lock = asyncio.Lock()
+        self._public_key = config.public_key
+        self._instrumentation = instrumentation
+        self._flush_timeout_seconds = config.flush_timeout_seconds
+        self._shutdown_timeout_seconds = config.shutdown_timeout_seconds
+        self._lifecycle = ClientLifecycle(client)
 
-    def instrument(self) -> None:
-        """Install configured process-level OpenTelemetry instrumentors."""
-        self._instrumentation.instrument()
-
-    def uninstrument(self) -> None:
-        """Remove configured process-level OpenTelemetry instrumentors."""
-        self._instrumentation.uninstrument()
-
-    def langchain_callbacks(
-        self,
-        *,
-        proxy_mode: bool,
-        callbacks: Sequence[BaseCallbackHandler] = (),
-        proxy_callbacks: Sequence[BaseCallbackHandler] = (),
-    ) -> list[BaseCallbackHandler]:
-        """Return callbacks for one LangChain/LangGraph call.
-
-        When `proxy_mode` is true, the returned list contains caller callbacks plus proxy callbacks. Otherwise it prepends this object's Langfuse
-        LangChain callback handler.
-        """
-        if proxy_mode:
-            return [*callbacks, *proxy_callbacks]
-        return [self._langchain_handler, *callbacks]
+    @contextmanager
+    def generation_callback(self) -> Iterator[LangfuseCallbackHandler]:
+        """Scope a direct-model handler to one run and end interrupted generations at exit."""
+        callback = _GenerationCallback(public_key=self._public_key)
+        try:
+            yield callback
+        finally:
+            callback.close_pending()
 
     def tool_span_callback(
         self,
@@ -322,20 +251,17 @@ class LangfuseTelemetry:
         root_input: object = None,
         root_metadata: dict[str, JsonValue] | None = None,
     ) -> Iterator[None]:
-        """Attach Langfuse trace attributes and optionally open the root observation.
+        """Propagate trace attributes and optionally open a root observation.
 
-        The context manager always calls `propagate_attributes`; when `root_observation` is true it also opens `client.start_as_current_observation`.
+        A root uses the ambient parent unless trace_id is set. Pass parent_span_id with that trace ID to continue a remote branch.
+
+        Without a root, attributes apply to the active span and its descendants. IDs and root payloads have no effect.
+
+        Telemetry failures are logged without replacing application errors or suppressing cancellation.
         """
-        if trace_id and parent_span_id:
-            trace_context = TraceContext(trace_id=trace_id, parent_span_id=parent_span_id)
-        elif trace_id:
-            trace_context = TraceContext(trace_id=trace_id)
-        else:
-            trace_context = None
+        trace_context = TraceRuntimeContext(trace_id, parent_span_id).as_trace_context() if trace_id else None
 
-        def start_propagation() -> AbstractContextManager[object]:
-            if not tags and metadata is None and version is None and trace_name is None:
-                return propagate_attributes(session_id=session_id, user_id=user_id)
+        def start_propagation() -> AbstractContextManager[None]:
             return propagate_attributes(
                 session_id=session_id,
                 user_id=user_id,
@@ -345,83 +271,63 @@ class LangfuseTelemetry:
                 version=version,
             )
 
-        with fail_open_context(
-            start_propagation,
-            logger=logger,
-            operation="Langfuse trace attribute propagation",
-        ):
-            if not root_observation:
-                yield
-                return
+        def start_root_observation() -> AbstractContextManager[Observation]:
+            return self.client.start_as_current_observation(
+                trace_context=trace_context,
+                name=name,
+                as_type=root_kind.value,
+                input=to_json_value(root_input),
+                metadata=root_metadata,
+                version=version,
+            )
 
-            def start_root_observation() -> AbstractContextManager[object]:
-                if trace_context is None and root_input is None and root_metadata is None and version is None:
-                    return self.client.start_as_current_observation(name=name, as_type=root_kind.value)
-                return self.client.start_as_current_observation(
-                    trace_context=trace_context,
-                    name=name,
-                    as_type=root_kind.value,
-                    input=to_json_value(root_input),
-                    metadata=root_metadata,
-                    version=version,
-                )
+        with ExitStack() as stack:
+            if root_observation:
+                if trace_context is not None:
+                    # Remote parents replace the span but Langfuse still inherits local user and metadata attributes.
+                    token = otel_context.attach(otel_context.Context())
+                    stack.callback(otel_context.detach, token)
+                    parent = _active_parent_observation_context.set(None)
+                    stack.callback(_active_parent_observation_context.reset, parent)
+                stack.enter_context(fail_open_context(start_root_observation, logger=logger, operation="Langfuse root observation"))
+            # propagate_attributes writes to the current span immediately.
+            stack.enter_context(fail_open_context(start_propagation, logger=logger, operation="Langfuse trace attribute propagation"))
+            yield
 
-            with fail_open_context(
-                start_root_observation,
-                logger=logger,
-                operation="Langfuse root observation lifecycle",
-            ):
-                yield
-
-    def emit_score[TValue: ScoreValue](
-        self,
-        *,
-        score: Score[TValue],
-        target: ScoreTarget = DEFAULT_SCORE_TARGET,
-    ) -> None:
-        """Emit a typed Langfuse score with this telemetry client's SDK client."""
-        emit_score(self.client, score=score, target=target)
-
-    def score_current_trace[TValue: ScoreValue](self, *, score: Score[TValue]) -> None:
-        """Attach a typed score to the trace active in this telemetry client."""
-        score_current_trace(self.client, score=score)
-
-    def score_current_span[TValue: ScoreValue](self, *, score: Score[TValue]) -> None:
-        """Attach a typed score to the active span or generation in this telemetry client."""
-        score_current_span(self.client, score=score)
+    def emit_score(self, *, score: Score, target: ScoreTarget) -> None:
+        """Queue a score for an explicit subject. Flush before suspending a worker."""
+        target.emit(self.client, score)
 
     async def shutdown(self) -> None:
-        """Stop instrumentation and shutdown Langfuse telemetry with the library timeout."""
-        async with self._shutdown_lock:
-            uninstrument_error: Exception | None = None
-            try:
-                self.uninstrument()
-            except RuntimeError as exc:
-                uninstrument_error = exc
-            if not self._client_shutdown:
-                await shutdown_client(self.client, timeout_seconds=self._shutdown_timeout_seconds)
-                self._client_shutdown = True
-            if uninstrument_error is not None:
-                raise uninstrument_error
+        """Release owned instrumentation and await the final SDK shutdown.
+
+        A timeout leaves the worker running. Retrying waits for the same operation.
+        """
+        try:
+            self._instrumentation.release()
+        finally:
+            await self._lifecycle.shutdown(self._shutdown_timeout_seconds)
 
     async def flush(self) -> None:
-        """Flush pending Langfuse telemetry without shutting down the client."""
-        async with self._shutdown_lock:
-            if self._client_shutdown:
-                message = "Cannot flush Langfuse telemetry after shutdown."
-                raise RuntimeError(message)
-            await flush_client(self.client, timeout_seconds=self._flush_timeout_seconds)
+        """Drain pending telemetry while retaining the process owner for warm reuse.
+
+        Raises TimeoutError if the worker has not finished by the deadline, or RuntimeError after shutdown begins.
+        """
+        await self._lifecycle.flush(self._flush_timeout_seconds)
 
     async def __aenter__(self) -> Self:
-        """Return this initialized telemetry owner."""
-        if self._client_shutdown or shutdown_started(self.client):
+        if self._lifecycle.shutdown_started:
             message = "Cannot enter a Langfuse telemetry owner after shutdown."
             raise RuntimeError(message)
         return self
 
-    async def __aexit__(self, _exc_type: object, _exc: object, _traceback: object) -> None:
-        """Shutdown telemetry when leaving an async ownership scope."""
-        await self.shutdown()
+    async def __aexit__(self, _exc_type: type[BaseException] | None, exc: BaseException | None, _traceback: TracebackType | None) -> None:
+        try:
+            await self.shutdown()
+        except Exception:
+            # Shutdown failures are logged at their source. Keep a body failure primary.
+            if exc is None:
+                raise
 
 
 def init_langfuse_telemetry(
@@ -430,28 +336,31 @@ def init_langfuse_telemetry(
     instrument_httpx: bool = False,
     instrument_botocore: bool = False,
 ) -> LangfuseTelemetry:
-    """Initialize Langfuse and install project-level instrumentation hooks."""
-    client = _init_langfuse_client(config)
-    try:
-        telemetry = LangfuseTelemetry(
-            client,
-            public_key=config.public_key,
-            instrument_httpx=instrument_httpx,
-            instrument_botocore=instrument_botocore,
-            tracer_provider=config.tracer_provider,
-            redact_http_auth_headers=config.redact_http_auth_headers,
-            flush_timeout_seconds=config.flush_timeout_seconds,
-            shutdown_timeout_seconds=config.shutdown_timeout_seconds,
-        )
-        telemetry.instrument()
-    except BaseException:
+    """Create one process owner, rejecting any existing SDK project.
+
+    Both instrumentors default to off. External HTTPX instrumentation prevents installing the authorization hook.
+
+    Raises RuntimeError if a project already owns the SDK, including after shutdown.
+    """
+    instrumentation = ProcessInstrumentation()
+    # The SDK exposes no public atomic check for pre-existing project owners.
+    with LangfuseResourceManager._lock:  # noqa: SLF001
+        if LangfuseResourceManager._instances:  # noqa: SLF001
+            message = "A Langfuse client already owns this process. Reuse the existing telemetry owner."
+            raise RuntimeError(message)
         try:
-            shutdown_failed_client(
-                client,
-                public_key=config.public_key,
-                timeout_seconds=config.shutdown_timeout_seconds,
+            # SDK shutdown cannot detach an exporter. Install hooks first so a failed hook can be retried safely.
+            instrumentation.install(
+                instrument_httpx=instrument_httpx,
+                instrument_botocore=instrument_botocore,
+                tracer_provider=config.tracer_provider,
+                redact_http_auth_headers=config.redact_http_auth_headers,
             )
-        except Exception:
-            logger.exception("Failed to shutdown Langfuse client after instrumentation setup failure")
-        raise
-    return telemetry
+            client = _init_langfuse_client(config)
+        except BaseException:
+            # release() logs failed hooks. Preserve the setup error.
+            with suppress(RuntimeError):
+                instrumentation.release()
+            raise
+    logger.debug("Initialized Langfuse telemetry (httpx=%s, botocore=%s)", instrument_httpx, instrument_botocore)
+    return LangfuseTelemetry(client, config=config, instrumentation=instrumentation)

@@ -658,7 +658,6 @@ dependencies = [
 redaction = [
     { name = "presidio-analyzer" },
     { name = "presidio-anonymizer" },
-    { name = "spacy" },
     { name = "tldextract" },
 ]
 
@@ -690,7 +689,6 @@ requires-dist = [
     { name = "opentelemetry-sdk", specifier = ">=1.44.0,<2" },
     { name = "presidio-analyzer", marker = "extra == 'redaction'", specifier = "==2.2.366" },
     { name = "presidio-anonymizer", marker = "extra == 'redaction'", specifier = "==2.2.366" },
-    { name = "spacy", marker = "extra == 'redaction'", specifier = "==3.8.18" },
     { name = "tldextract", marker = "extra == 'redaction'", specifier = ">=5.3.2,<6" },
 ]
 provides-extras = ["redaction"]

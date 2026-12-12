@@ -1,103 +1,66 @@
-"""Contract tests for the private Langfuse SDK internals this package relies on.
+"""Process ownership and trace isolation with the installed SDK."""
 
-Each failure names the attribute, the dependent module, and the required action so a
-Langfuse version bump surfaces breakage here instead of at runtime.
-"""
+from unittest.mock import patch
 
-import importlib
-import threading
-from uuid import uuid4
-
-from langfuse import Langfuse, get_client
-from langfuse._client.resource_manager import LangfuseResourceManager
+import pytest
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
+from opentelemetry.instrumentation.dependencies import DependencyConflict, DependencyConflictError
+from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from digintlab_langfuse import LangfuseClientConfig
-from digintlab_langfuse.client import _init_langfuse_client
-
-_UPGRADE_HINT = "update digintlab_langfuse before bumping langfuse"
+from digintlab_langfuse import LangfuseClientConfig, init_langfuse_telemetry
 
 
-def _message(attribute: str, module: str, expectation: str) -> str:
-    return f"{attribute} {expectation}; digintlab_langfuse.{module} depends on it: {_UPGRADE_HINT}."
+@pytest.mark.asyncio
+async def test_failed_installation_cannot_export_spans_from_retry() -> None:
+    provider = TracerProvider()
+    failed = InMemorySpanExporter()
+    active = InMemorySpanExporter()
+    config = LangfuseClientConfig(public_key="pk-retry", secret_key="secret", tracer_provider=provider, span_exporter=failed)
+    with (
+        patch.object(HTTPXClientInstrumentor, "instrument", side_effect=RuntimeError),
+        pytest.raises(RuntimeError),
+    ):
+        init_langfuse_telemetry(config, instrument_httpx=True)
+
+    async with init_langfuse_telemetry(
+        LangfuseClientConfig(public_key="pk-retry", secret_key="secret", tracer_provider=provider, span_exporter=active),
+    ) as telemetry:
+        with telemetry.trace_call(name="retry", session_id="run", user_id="user", root_observation=True):
+            pass
+
+    assert [s.name for s in active.get_finished_spans()] == ["retry"]
+    assert not failed.get_finished_spans()
 
 
-def _build_client() -> tuple[str, Langfuse]:
-    public_key = f"pk-internals-{uuid4()}"
-    client = _init_langfuse_client(
-        LangfuseClientConfig(
-            public_key=public_key,
-            secret_key="internals-secret",
-            span_exporter=InMemorySpanExporter(),
-        )
+@pytest.mark.asyncio
+async def test_direct_callbacks_keep_each_runs_trace_id() -> None:
+    exporter = InMemorySpanExporter()
+    async with init_langfuse_telemetry(
+        LangfuseClientConfig(public_key="pk-direct", secret_key="secret", tracer_provider=TracerProvider(), span_exporter=exporter)
+    ) as telemetry:
+        runnable = FakeListChatModel(responses=["one", "two"])
+        with telemetry.generation_callback() as first:
+            runnable.invoke("hello", config={"callbacks": [first]})
+            first_id = first.last_trace_id
+        with telemetry.generation_callback() as second:
+            runnable.invoke("world", config={"callbacks": [second]})
+        assert first_id is not None
+        assert first.last_trace_id == first_id
+        assert second.last_trace_id != first_id
+
+
+def test_httpx_cannot_silently_skip_required_redaction() -> None:
+    config = LangfuseClientConfig(
+        public_key="pk-httpx",
+        secret_key="secret",
+        tracer_provider=TracerProvider(),
+        span_exporter=InMemorySpanExporter(),
+        redact_http_auth_headers=True,
     )
-    return public_key, client
-
-
-def test_resource_manager_lock_is_a_reentrant_context_manager() -> None:
-    lock = LangfuseResourceManager._lock
-    expectation = "must be a reentrant lock usable as a context manager (initialize_client holds it while Langfuse() re-acquires it)"
-    message = _message("LangfuseResourceManager._lock", "_lifecycle:58", expectation)
-
-    assert isinstance(lock, type(threading.RLock())), message
-    with lock, lock:
-        pass
-
-
-def test_resource_manager_instances_is_a_dict_keyed_by_public_key() -> None:
-    public_key, _client = _build_client()
-    instances = LangfuseResourceManager._instances
-
-    assert isinstance(instances, dict), _message("LangfuseResourceManager._instances", "_lifecycle:74", "must be a dict")
-    assert public_key in instances, _message("LangfuseResourceManager._instances", "_lifecycle:83", "must be keyed by the client's public key")
-    assert isinstance(instances[public_key], LangfuseResourceManager), _message(
-        "LangfuseResourceManager._instances", "_lifecycle:83", "must map public keys to LangfuseResourceManager"
-    )
-
-
-def test_resource_manager_instances_supports_key_deletion() -> None:
-    public_key, _client = _build_client()
-    instances = LangfuseResourceManager._instances
-
-    with LangfuseResourceManager._lock:
-        del instances[public_key]
-
-    assert not instances, _message("LangfuseResourceManager._instances", "_lifecycle:84", "must support `del` by public key")
-
-
-def test_langfuse_resources_attribute_is_the_shared_resource_manager() -> None:
-    public_key, client = _build_client()
-    alias = get_client(public_key=public_key)
-
-    assert hasattr(client, "_resources"), _message("Langfuse._resources", "_lifecycle:38 and spans:131", "must exist on Langfuse")
-    assert isinstance(client._resources, LangfuseResourceManager), _message(
-        "Langfuse._resources", "_lifecycle:38 and spans:131", "must be a LangfuseResourceManager"
-    )
-    assert alias is not client, _message("get_client()", "_lifecycle:38", "must return a distinct facade for an existing key")
-    assert alias._resources is client._resources, _message(
-        "Langfuse._resources", "_lifecycle:38 and spans:131", "must be shared by every facade of one public key"
-    )
-
-
-def test_resource_manager_shutdown_flag_and_method() -> None:
-    _public_key, client = _build_client()
-    resources = client._resources
-
-    assert resources is not None
-    flag = resources._shutdown
-    assert flag is False, _message("LangfuseResourceManager._shutdown", "tests/conftest.py cleanup", "must be a bool, False for a live client")
-    assert callable(resources.shutdown), _message("LangfuseResourceManager.shutdown", "tests/conftest.py cleanup", "must be callable")
-
-    resources.shutdown()
-
-    assert resources._shutdown is True, _message(
-        "LangfuseResourceManager._shutdown", "tests/conftest.py cleanup", "must become True after shutdown()"
-    )
-
-
-def test_langfuse_observation_wrapper_is_importable_from_private_module() -> None:
-    module = importlib.import_module("langfuse._client.span")
-
-    assert hasattr(module, "LangfuseObservationWrapper"), _message(
-        "langfuse._client.span.LangfuseObservationWrapper", "callbacks:31", "must be importable"
-    )
+    with (
+        patch.object(HTTPXClientInstrumentor, "_check_dependency_conflicts", return_value=DependencyConflict("httpx")),
+        pytest.raises(DependencyConflictError),
+    ):
+        init_langfuse_telemetry(config, instrument_httpx=True)

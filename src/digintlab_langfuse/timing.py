@@ -1,21 +1,18 @@
 """OpenTelemetry span timing aggregation helpers."""
 
+import logging
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import Lock
 
-from opentelemetry import context as context_api
-from opentelemetry.sdk.trace import ReadableSpan, Span, TracerProvider
-from opentelemetry.sdk.trace.export import SpanProcessor
+from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 
 __all__ = [
     "ElapsedTimer",
     "SpanTimingBucket",
     "SpanTimingProcessor",
-    "SpanTimingRecorder",
-    "create_span_timing_recorder",
     "default_span_timing_key",
     "elapsed_timer",
 ]
@@ -24,15 +21,11 @@ SPAN_TIMING_OVERFLOW_KEY = "__overflow__"
 DEFAULT_MAX_SPAN_TIMING_BUCKETS = 1_000
 
 
-def _monotonic() -> float:
-    return time.monotonic()
-
-
 @dataclass(slots=True)
 class ElapsedTimer:
     """Small monotonic elapsed-time recorder for local code sections."""
 
-    _started_at: float = field(default_factory=_monotonic)
+    _started_at: float = field(default_factory=time.monotonic)
     _stopped_at: float | None = None
 
     @property
@@ -101,15 +94,16 @@ class SpanTimingProcessor(SpanProcessor):
         self._buckets: dict[str, SpanTimingBucket] = {}
         self._lock = Lock()
 
-    def on_start(self, span: Span, parent_context: context_api.Context | None = None) -> None:
-        """No-op start hook required by the OpenTelemetry processor protocol."""
-
     def on_end(self, span: ReadableSpan) -> None:
         """Aggregate one completed span duration."""
         elapsed = _span_elapsed_seconds(span)
         if elapsed is None:
             return
-        key = self._key(span)
+        try:
+            key = self._key(span)
+        except Exception as error:  # noqa: BLE001 - OTel forbids propagating failures from on_end.
+            logging.getLogger(__name__).warning("Dropped span timing after key failure (%s)", type(error).__name__)
+            return
         if not key:
             return
 
@@ -148,36 +142,3 @@ class SpanTimingProcessor(SpanProcessor):
     def shutdown(self) -> None:
         """Release accumulated timings during provider shutdown."""
         self.reset()
-
-    def force_flush(self, _timeout_millis: int = 30_000) -> bool:
-        """No buffered export work exists, so flushing always succeeds."""
-        return True
-
-
-@dataclass(frozen=True, slots=True)
-class SpanTimingRecorder:
-    """Tracer provider plus timing processor installed on it."""
-
-    tracer_provider: TracerProvider
-    processor: SpanTimingProcessor
-
-    def snapshot(self, *, reset: bool = False) -> tuple[SpanTimingBucket, ...]:
-        """Return current timing buckets, optionally resetting accumulated timings."""
-        return self.processor.snapshot(reset=reset)
-
-    def reset(self) -> None:
-        """Clear accumulated timing buckets."""
-        self.processor.reset()
-
-
-def create_span_timing_recorder(
-    *,
-    key: Callable[[ReadableSpan], str] = default_span_timing_key,
-    tracer_provider: TracerProvider | None = None,
-    max_buckets: int = DEFAULT_MAX_SPAN_TIMING_BUCKETS,
-) -> SpanTimingRecorder:
-    """Create or extend a tracer provider with a span timing processor."""
-    provider = tracer_provider or TracerProvider()
-    processor = SpanTimingProcessor(key=key, max_buckets=max_buckets)
-    provider.add_span_processor(processor)
-    return SpanTimingRecorder(tracer_provider=provider, processor=processor)
