@@ -4,6 +4,22 @@ All notable changes to this package are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-12
+
+### Breaking changes
+
+- Removed the prompt, experiment and budget helpers, standalone score functions and `langchain_callbacks`.
+
+### Added
+
+- `generation_callback()` records direct model calls without duplicating graph or tool spans.
+
+### Fixed
+
+- Close interrupted tool calls and isolate concurrent traces.
+- Preserve caller metadata when forwarding trace context to LiteLLM.
+- Mask nested credentials and keep exception payloads out of exported span errors.
+
 ## [0.5.1] - 2026-11-18
 
 ### Changed
@@ -58,7 +74,8 @@ All notable changes to this package are documented here. The format follows [Kee
 - Replaced type-specific score convenience methods with the typed `Score` and `ScoreTarget` API.
 - Limited support to Python 3.13–3.14 and Langfuse 4.14.2.
 
-[Unreleased]: https://github.com/DigintLab/digintlab-langfuse-python/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/DigintLab/digintlab-langfuse-python/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/DigintLab/digintlab-langfuse-python/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/DigintLab/digintlab-langfuse-python/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/DigintLab/digintlab-langfuse-python/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/DigintLab/digintlab-langfuse-python/releases/tag/v0.4.0
