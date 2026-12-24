@@ -4,6 +4,8 @@ All notable changes to this package are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-24
+
 ### Added
 
 - `operation_callbacks()` scopes application-owned generation and tool observations for direct and proxied models. Private exchange capture is optional. Existing callback defaults are unchanged.
@@ -79,7 +81,8 @@ All notable changes to this package are documented here. The format follows [Kee
 - Replaced type-specific score convenience methods with the typed `Score` and `ScoreTarget` API.
 - Limited support to Python 3.13–3.14 and Langfuse 4.14.2.
 
-[Unreleased]: https://github.com/DigintLab/digintlab-langfuse-python/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/DigintLab/digintlab-langfuse-python/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/DigintLab/digintlab-langfuse-python/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/DigintLab/digintlab-langfuse-python/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/DigintLab/digintlab-langfuse-python/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/DigintLab/digintlab-langfuse-python/compare/v0.4.0...v0.5.0
