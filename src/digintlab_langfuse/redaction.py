@@ -19,6 +19,7 @@ from langfuse.types import (
 from digintlab_langfuse.json_values import JsonValue
 
 __all__ = [
+    "DEFAULT_SENSITIVE_FIELD_NAMES",
     "SensitiveDataRedactionConfig",
     "create_sensitive_data_mask",
     "create_sensitive_data_otel_mask",
