@@ -41,7 +41,32 @@ asyncio.run(main())
 
 Keep the generation callback scope open until all model requests finish. It closes unfinished generations at exit. Generations are siblings under the active node and do not become the current span. It uses Langfuse's LangChain usage parsing and forwards a finite, nonnegative `response_cost` from LangChain output or chat response metadata when available. Langfuse pricing depends on the recorded model and usage when the provider supplies no cost. For manual generations use `spans.observe_generation` without a generation callback.
 
-## LiteLLM proxy
+## Local generation and tool observations
+
+Use `operation_callbacks()` when the application owns generation export for both direct and proxied requests. Disable the proxy's independent exporter in this mode. This callback pair replaces `generation_callback()` and `tool_span_callback()` for the trace. It records application-visible exchanges, so a proxy's internal retries and transformations remain outside its view.
+
+```python
+from digintlab_langfuse import SensitiveDataRedactionConfig
+from digintlab_langfuse.callbacks import GenerationInfo
+
+# Inside the active trace, with a configured telemetry client and chat model.
+with telemetry.operation_callbacks(
+    generation=lambda: GenerationInfo(name="chat", model="configured-model", metadata={}),
+    tool_name=lambda name: name if name in {"lookup", "search"} else "unknown",
+    summarize_output=lambda result: {"output": {"returned": result is not None}},
+    redaction=SensitiveDataRedactionConfig(pii_entities=frozenset()),
+    capture_model_exchanges=True,
+) as callbacks:
+    reply = await model.ainvoke("What is 2 + 2?", config={"callbacks": list(callbacks)})
+```
+
+The example opts into private exchange capture. By default the pair records timing, model labels, numeric controls, available usage and supplied prices, completion status and your tool summaries. Enabling capture adds visible messages, tool definitions and calls, structured output schemas, refusals, assistant replies and structured tool arguments. Interrupted streams retain available visible text marked partial. A successful response rejected by a structured parser can still supply usage and visible assistant text. HTTP rejections, hidden reasoning, rendered tool inputs, arbitrary callback metadata and exception text stay out of these observations. Pending spans close when the scope exits.
+
+Choose trusted names, generation metadata and summaries. They are exported in both modes. The exchange redaction policy masks structured credential fields and bearer tokens in this example. Free text can still contain secrets. Restrict access to private projects. The client-wide masking hooks described below are independent.
+
+`digintlab_langfuse.usage.model_usage` and `rejected_generation` return token counts and an optional supplied cost without requiring a client. Missing cost remains `None`. `generation_usage` separates cached input and reasoning tokens for Langfuse. `litellm_response_cost` reads supplied cost from a response mapping or Pydantic response. `digintlab_langfuse.exchanges` provides `generation_messages`, `refusal_text` and `response_warning` for callers that inspect the same LangChain replies.
+
+## Proxy-owned LiteLLM generation export
 
 Use a proxy configured to export generations to the same Langfuse project and to honor `existing_trace_id` and `parent_observation_id`. Set `LITELLM_BASE_URL` to its OpenAI-compatible endpoint including `/v1`, `LITELLM_API_KEY` to its key and `LITELLM_MODEL` to a configured route. The proxy owns generation export, so omit the local generation callback.
 

@@ -10,6 +10,7 @@ from types import TracebackType
 from typing import Self
 
 import httpx
+from langchain_core.callbacks import BaseCallbackHandler
 from langfuse import Langfuse, propagate_attributes
 from langfuse._client.resource_manager import LangfuseResourceManager
 from langfuse.langchain import CallbackHandler as LangfuseCallbackHandler
@@ -21,7 +22,15 @@ from opentelemetry.sdk.trace.export import SpanExporter
 from digintlab_langfuse._instrumentation import ProcessInstrumentation
 from digintlab_langfuse._lifecycle import ClientLifecycle
 from digintlab_langfuse._reliability import Observation, fail_open_context
-from digintlab_langfuse.callbacks import ToolObservationResult, ToolSpanCallback, _GenerationCallback
+from digintlab_langfuse.callbacks import (
+    GenerationInfo,
+    ToolObservationResult,
+    ToolSpanCallback,
+    _GenerationCallback,
+    _StructuredGenerationCallback,
+    _StructuredToolCallback,
+)
+from digintlab_langfuse.exchanges import _Exchanges
 from digintlab_langfuse.json_values import JsonValue, to_json_value
 from digintlab_langfuse.litellm import with_litellm_proxy_trace_metadata
 from digintlab_langfuse.redaction import SensitiveDataRedactionConfig, create_sensitive_data_mask, create_sensitive_data_otel_mask
@@ -160,6 +169,29 @@ class LangfuseTelemetry:
             yield callback
         finally:
             callback.close_pending()
+
+    @contextmanager
+    def operation_callbacks(
+        self,
+        *,
+        generation: Callable[[], GenerationInfo],
+        tool_name: Callable[[str], str],
+        summarize_output: Callable[[object], ToolObservationResult],
+        redaction: SensitiveDataRedactionConfig,
+        capture_model_exchanges: bool = False,
+    ) -> Iterator[tuple[BaseCallbackHandler, BaseCallbackHandler]]:
+        """Own generation and tool observations locally for one active trace.
+
+        Use instead of other generation and tool exporters. Callback metadata, rendered tool inputs
+        and hidden reasoning are excluded. The caller supplies trusted labels and tool summaries.
+        """
+        exchanges = _Exchanges(redaction)
+        models = _StructuredGenerationCallback(self.client, generation, exchanges, capture=capture_model_exchanges)
+        tools = _StructuredToolCallback(self.client, tool_name, summarize_output, exchanges if capture_model_exchanges else None)
+        with ExitStack() as stack:
+            stack.callback(tools.close_pending)
+            stack.callback(models.close_pending)
+            yield models, tools
 
     def tool_span_callback(
         self,

@@ -2,24 +2,29 @@
 
 import logging
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from threading import Lock
 from typing import Literal, TypedDict
 from uuid import UUID
 
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import ToolMessage
-from langchain_core.outputs import ChatGeneration, LLMResult
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, LLMResult
 from langfuse import Langfuse, LangfuseGeneration, LangfuseTool, get_client
 from langfuse.api.commons.types import ObservationLevel
 from langfuse.langchain import CallbackHandler as LangfuseCallbackHandler
 
 from digintlab_langfuse._reliability import Observation, suppress_telemetry_errors
+from digintlab_langfuse.exchanges import _Exchanges, generation_messages, refusal_text, response_warning
 from digintlab_langfuse.json_values import JsonValue, to_json_value
 from digintlab_langfuse.spans import _active_parent_observation, current_trace_id
+from digintlab_langfuse.usage import _rejected_generation, generation_usage, model_usage
 
 __all__ = [
+    "GenerationInfo",
     "ToolObservationResult",
     "ToolSpanCallback",
 ]
@@ -87,13 +92,6 @@ class ToolObservationResult(TypedDict, total=False):
     status_message: str
 
 
-def _tool_name(serialized: dict[str, object], kwargs: dict[str, object]) -> str:
-    raw_name = serialized.get("name") or kwargs.get("name")
-    if isinstance(raw_name, str) and raw_name.strip():
-        return raw_name.strip()
-    return "tool"
-
-
 class ToolSpanCallback(BaseCallbackHandler):
     """Emit Langfuse tool observations under the active graph-node span.
 
@@ -139,27 +137,43 @@ class ToolSpanCallback(BaseCallbackHandler):
                 return
             # Explicit trace_context marks even a local tool as a remote root in Langfuse.
             parent = _active_parent_observation(lf) or lf
-            # For structured calls LangChain also supplies a Python repr, which bypasses JSON field masking.
-            tool_input = self._json_value_converter(inputs if inputs is not None else input_str)
-            tool_metadata: dict[str, JsonValue] = {
-                "run_id": str(run_id),
-                "parent_run_id": str(parent_run_id) if parent_run_id else "",
-                "tags": self._json_value_converter(tags or []),
-            }
-            if metadata:
-                tool_metadata["metadata"] = self._json_value_converter(metadata)
-            span = parent.start_observation(
-                name=_tool_name(serialized or {}, kwargs),
-                as_type="tool",
-                input={"input": tool_input},
-                metadata=tool_metadata,
+            name = (serialized or {}).get("name") or kwargs.get("name")
+            name, payload, details = self._tool_fields(
+                name if isinstance(name, str) else "", inputs, input_str, run_id=run_id, parent_run_id=parent_run_id, tags=tags, metadata=metadata
             )
+            span = parent.start_observation(name=name, as_type="tool", input=payload, metadata=details)
             with self._span_lock:
                 if self._spans is not None and run_id not in self._spans:
                     self._spans[run_id] = span
                     return
             # A concurrent close or another start claimed this run while the SDK was working.
             self._finish_incomplete(span)
+
+    def _tool_fields(
+        self,
+        name: str,
+        inputs: dict[str, object] | None,
+        input_str: str,
+        *,
+        run_id: UUID,
+        parent_run_id: UUID | None,
+        tags: list[str] | None,
+        metadata: dict[str, object] | None,
+    ) -> tuple[str, JsonValue, dict[str, JsonValue] | None]:
+        # For structured calls LangChain also supplies a Python repr, which bypasses JSON field masking.
+        tool_input = self._json_value_converter(inputs if inputs is not None else input_str)
+        details: dict[str, JsonValue] = {
+            "run_id": str(run_id),
+            "parent_run_id": str(parent_run_id) if parent_run_id else "",
+            "tags": self._json_value_converter(tags or []),
+        }
+        if metadata:
+            details["metadata"] = self._json_value_converter(metadata)
+        return name.strip() or "tool", {"input": tool_input}, details
+
+    @staticmethod
+    def _error_output(reason: str) -> dict[str, JsonValue]:
+        return {"status": "error", "error": reason}
 
     def close_pending(self) -> None:
         """End unfinished tools once and retire this callback at trace exit."""
@@ -181,12 +195,14 @@ class ToolSpanCallback(BaseCallbackHandler):
             with suppress_telemetry_errors(logger, "Langfuse tool end"):
                 span.end()
 
+    _incomplete_status = "Trace ended before the tool returned."
+
     def _finish_incomplete(self, span: LangfuseTool) -> None:
         with self._finish(span):
             span.update(
-                output={"status": "error", "error": "incomplete"},
+                output=self._error_output("incomplete"),
                 level="ERROR",
-                status_message="Trace ended before the tool returned.",
+                status_message=self._incomplete_status,
             )
 
     def _take_span(self, run_id: UUID) -> LangfuseTool | None:
@@ -233,4 +249,167 @@ class ToolSpanCallback(BaseCallbackHandler):
             return
         with self._finish(span):
             error_type = type(error).__name__
-            span.update(output={"status": "error", "error": error_type}, level="ERROR", status_message=error_type)
+            span.update(output=self._error_output(error_type), level="ERROR", status_message=error_type)
+
+
+class _StructuredToolCallback(ToolSpanCallback):
+    """Project only structured arguments and consumer-selected names and summaries."""
+
+    _incomplete_status = "incomplete"
+
+    def __init__(
+        self, client: Langfuse, name: Callable[[str], str], summarize: Callable[[object], ToolObservationResult], exchanges: _Exchanges | None
+    ) -> None:
+        super().__init__(client_getter=lambda: client, summarize_output=summarize)
+        self._name = name
+        self._exchanges = exchanges
+
+    def _tool_fields(
+        self,
+        name: str,
+        inputs: dict[str, object] | None,
+        input_str: str,
+        **_context: object,
+    ) -> tuple[str, JsonValue, dict[str, JsonValue] | None]:
+        # Rendered inputs can contain secrets, and metadata can carry the entire request.
+        del input_str
+        return self._name(name), self._exchanges.private_value(inputs) if self._exchanges else None, None
+
+    @staticmethod
+    def _error_output(reason: str) -> dict[str, JsonValue]:
+        return {"status": "error", "error": reason, "output_chars": 0}
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationInfo:
+    """Trusted application labels for the current model invocation, resolved at start."""
+
+    name: str
+    model: str
+    metadata: Mapping[str, JsonValue]
+
+
+@dataclass(slots=True)
+class _PendingGeneration:
+    span: LangfuseGeneration
+    first_token: datetime | None = None
+    visible_chunks: list[str] = field(default_factory=list)
+    refusal_chunks: list[str] = field(default_factory=list)
+
+
+class _StructuredGenerationCallback(BaseCallbackHandler):
+    """Record local exchanges on either route without exporting callback metadata or raw tokens."""
+
+    def __init__(self, client: Langfuse, generation: Callable[[], GenerationInfo], exchanges: _Exchanges, *, capture: bool) -> None:
+        super().__init__()
+        self._client = client
+        self._generation = generation
+        self._exchanges = exchanges
+        self._capture = capture
+        self._lock = Lock()
+        self._pending: dict[UUID, _PendingGeneration] | None = {}
+
+    def _start(self, run_id: UUID, messages: int, payload: JsonValue, params: object = None) -> None:
+        with self._lock:
+            if self._pending is None or run_id in self._pending:
+                return
+        if not current_trace_id(self._client):
+            return
+        parent = _active_parent_observation(self._client) or self._client
+        info = self._generation()
+        span = parent.start_observation(
+            name=info.name,
+            as_type="generation",
+            model=info.model,
+            model_parameters=self._exchanges.model_parameters(params, capture=self._capture),
+            input=payload,
+            metadata={**info.metadata, "message_count": messages},
+        )
+        with self._lock:
+            if self._pending is not None and run_id not in self._pending:
+                self._pending[run_id] = _PendingGeneration(span)
+                return
+        # Trace shutdown raced with SDK startup. Finish this span outside the lock.
+        self._fail(_PendingGeneration(span), "incomplete")
+
+    def on_chat_model_start(self, serialized: dict[str, object], messages: list[list[BaseMessage]], *, run_id: UUID, **kwargs: object) -> None:
+        del serialized
+        with suppress_telemetry_errors(logger, "Langfuse chat start"):
+            params = kwargs.get("invocation_params")
+            payload = self._exchanges.model_input(messages, params) if self._capture else None
+            self._start(run_id, sum(map(len, messages)), payload, params)
+
+    def on_llm_start(self, serialized: dict[str, object], prompts: list[str], *, run_id: UUID, **_kwargs: object) -> None:
+        del serialized
+        with suppress_telemetry_errors(logger, "Langfuse generation start"):
+            self._start(run_id, len(prompts), self._exchanges.private_value(prompts) if self._capture else None)
+
+    def on_llm_new_token(self, token: object, *, run_id: UUID, **kwargs: object) -> None:
+        del token
+        with suppress_telemetry_errors(logger, "Langfuse generation chunk"), self._lock:
+            operation = self._pending.get(run_id) if self._pending else None
+            if operation is None:
+                return
+            if operation.first_token is None:
+                operation.first_token = datetime.now(UTC)
+            if self._capture and isinstance(chunk := kwargs.get("chunk"), ChatGenerationChunk):
+                if text := str(chunk.message.text):
+                    operation.visible_chunks.append(text)
+                if isinstance(chunk.message, AIMessage) and (refusal := refusal_text(chunk.message)):
+                    operation.refusal_chunks.append(refusal)
+
+    def _take(self, run_id: UUID) -> _PendingGeneration | None:
+        with self._lock:
+            return self._pending.pop(run_id, None) if self._pending else None
+
+    @staticmethod
+    @contextmanager
+    def _finish(operation: _PendingGeneration) -> Iterator[LangfuseGeneration]:
+        try:
+            with suppress_telemetry_errors(logger, "Langfuse generation update"):
+                yield operation.span
+                if operation.first_token:
+                    operation.span.update(completion_start_time=operation.first_token)
+        finally:
+            with suppress_telemetry_errors(logger, "Langfuse generation end"):
+                operation.span.end()
+
+    def on_llm_end(self, response: LLMResult, *, run_id: UUID, **_kwargs: object) -> None:
+        if (operation := self._take(run_id)) is None:
+            return
+        with self._finish(operation) as span:
+            counts, cost = model_usage(response)
+            span.update(
+                output=self._exchanges.model_output(response) if self._capture else None,
+                usage_details=generation_usage(counts),
+                cost_details={"total": cost} if cost is not None else None,
+            )
+            if not response.generations or not response.generations[-1]:
+                span.update(level="ERROR", status_message="empty_generation")
+                return
+            for message in generation_messages(response):
+                if warning := response_warning(message):
+                    span.update(level="WARNING", status_message=warning)
+                    break
+
+    def _fail(self, operation: _PendingGeneration, reason: str, response: object = None) -> None:
+        with self._finish(operation) as span:
+            counts, cost, items = _rejected_generation(response)
+            span.update(
+                level="ERROR",
+                status_message=reason,
+                output=self._exchanges.interrupted_output(items, operation.visible_chunks, operation.refusal_chunks) if self._capture else None,
+                usage_details=generation_usage(counts) if counts else None,
+                cost_details={"total": cost} if cost is not None else None,
+            )
+
+    def on_llm_error(self, error: BaseException, *, run_id: UUID, **kwargs: object) -> None:
+        if operation := self._take(run_id):
+            self._fail(operation, type(error).__name__, kwargs.get("response"))
+
+    def close_pending(self) -> None:
+        with self._lock:
+            pending, self._pending = self._pending, None
+        if pending:
+            for operation in pending.values():
+                self._fail(operation, "incomplete")

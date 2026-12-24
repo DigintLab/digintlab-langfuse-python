@@ -4,6 +4,11 @@ All notable changes to this package are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `operation_callbacks()` scopes application-owned generation and tool observations for direct and proxied models. Private exchange capture is optional. Existing callback defaults are unchanged.
+- Shared LangChain reply, usage and supplied-cost readers work without a configured telemetry client.
+
 ## [0.6.0] - 2026-12-12
 
 ### Breaking changes
